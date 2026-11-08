@@ -1,0 +1,346 @@
+# Lima Ultra (RK3229) — Gigabit Ethernet fix for Armbian `rk322x-box`
+
+Board: Lima P2-HD / Ultra, Rockchip RK3229, external Realtek **RTL8211E** PHY
+on **RGMII**, advertised 1 Gbit/s.
+Tested system: Armbian community 26.11.0-trunk.120 (Trixie),
+kernel `6.18.60-current-rockchip`, armv7l.
+
+This document describes the problem, the fix, the installed persistence layer,
+how to apply the fix to any future Armbian `rk322x-box` system, and how to
+verify or roll it back.
+
+---
+
+## 1. Symptom
+
+The generic Armbian `rk322x-box` image boots, but Ethernet never comes up:
+
+* U-Boot prints `Could not get PHY for ethernet@30200000: addr -1`.
+* Linux has `end0`/`eth0` but no carrier, no DHCP lease.
+* `dmesg` shows no `Link is Up` for `rk_gmac-dwmac`.
+* Sometimes the MDIO bus shows only `unbound` PHY devices.
+
+The generic image is written for a different RK322x box variant that uses an
+**internal RMII PHY**. The Lima Ultra uses an **external RTL8211E on RGMII**,
+so the stock device tree and the boot loader both misconfigure the MAC.
+
+---
+
+## 2. Root cause (two independent problems)
+
+### 2.1 Wrong device tree
+
+The packaged `rk322x-box.dtb` describes the internal PHY:
+
+```
+/ethernet@30200000
+    phy-mode        = "rmii"
+    phy-handle      = <internal PHY>
+    assigned-clocks = <CRU SCLK_MAC_SRC>       # 50 MHz
+    assigned-clock-rates = <50000000>
+```
+
+The Lima needs:
+
+```
+    phy-mode        = "rgmii"
+    # no phy-handle: let the MAC scan the MDIO bus for the RTL8211E
+    clock_in_out    = "output"
+    assigned-clocks = <CRU SCLK_MAC_SRC>, <CRU SCLK_MAC>
+    assigned-clock-parents = <CRU PLL_CPLL>, <CRU SCLK_MAC_SRC>
+    assigned-clock-rates = <125000000>, <125000000>
+    pinctrl-0       = <&rgmii_pins>
+    tx_delay        = <0x30>
+    rx_delay        = <0x10>
+```
+
+### 2.2 U-Boot hides the external PHY
+
+During its network probe U-Boot sets **`GRF_CON_MUX` bit 15**
+(`GMAC_INTEGRATED_PHY`) in the GRF register at physical address
+`0x11000050`. That bit routes the MAC's MDIO bus to the non-existent internal
+PHY, so the RTL8211E at MDIO address 0 is invisible.
+
+The register is protected by OP-TEE on this board: reads of `/dev/mem` work,
+but **writes fail** (`SIGBUS` on mmap, `EADDRNOTAVAIL` on pwrite). The bit can
+only be cleared from the boot loader, immediately before the kernel is started.
+A hiword-masked write clears bit 15:
+
+```
+mw.l 0x11000050 0x80000000
+```
+
+Observed transition: `0x8116` → `0x0116`.
+
+Every `boot` / `bootflow scan` in U-Boot re-runs the network probe and sets the
+bit again, so the clear must be part of `/boot/boot.scr`, just before `bootz`.
+
+---
+
+## 3. Installed files
+
+| Path | Purpose |
+| --- | --- |
+| `/usr/local/sbin/lima-gmac-fix` | Idempotent fixer: regenerates the board DTB, points `armbianEnv.txt` at it, ensures the GRF clear is in the boot script. |
+| `/usr/local/share/lima-gmac/rk322x-box-rgmii-intclk.dtb` | Known-good fallback DTB, used if regeneration from a future base DTB fails. |
+| `/boot/dtb-<version>/rk322x-box-rgmii-intclk.dtb` | Generated board DTB for the running kernel. |
+| `/boot/boot.cmd` | Contains `mw.l 0x11000050 0x80000000` immediately before `bootz`. |
+| `/boot/boot.scr` | Compiled `boot.cmd` (what U-Boot actually executes). |
+| `/boot/armbianEnv.txt` | Contains `fdtfile=rk322x-box-rgmii-intclk.dtb`. |
+| `/etc/apt/apt.conf.d/99lima-gmac-fix` | `DPkg::Post-Invoke` hook, runs the fixer after every package operation. |
+| `/etc/kernel/postinst.d/zz-lima-gmac-fix` | Kernel post-install hook. |
+| `/etc/systemd/system/lima-gmac-fix.service` | Boot-time oneshot that re-asserts the configuration. |
+
+Original boot files are backed up as `/boot/boot.cmd.orig` and
+`/boot/boot.scr.orig` (created during the initial manual fix, if present).
+
+---
+
+## 4. Applying the fix to a fresh system
+
+Prerequisites on the target:
+
+```
+apt-get update
+apt-get install -y device-tree-compiler u-boot-tools
+```
+
+This directory is a complete bundle. Copy it to the target (USB stick, `scp`
+once networking works, or over the serial console) and run:
+
+```
+chmod +x install.sh
+./install.sh
+reboot
+```
+
+`install.sh` installs the fixer, the fallback DTB, the apt/kernel hooks and the
+systemd unit, runs the fixer once, and enables the boot service. It is
+idempotent and safe to re-run.
+
+Or install the pieces manually:
+
+```
+install -m 0755 lima-gmac-fix /usr/local/sbin/lima-gmac-fix
+install -d -m 0755 /usr/local/share/lima-gmac
+install -m 0644 rk322x-box-rgmii-intclk.dtb \
+        /usr/local/share/lima-gmac/rk322x-box-rgmii-intclk.dtb
+install -m 0644 99lima-gmac-fix /etc/apt/apt.conf.d/99lima-gmac-fix
+install -m 0755 zz-lima-gmac-fix /etc/kernel/postinst.d/zz-lima-gmac-fix
+install -m 0644 lima-gmac-fix.service \
+        /etc/systemd/system/lima-gmac-fix.service
+install -m 0644 LIMA-ETHERNET-FIX.md /root/LIMA-ETHERNET-FIX.md
+/usr/local/sbin/lima-gmac-fix
+systemctl daemon-reload
+systemctl enable lima-gmac-fix.service
+reboot
+```
+
+The fallback DTB is optional: the fixer can generate the board DTB from the
+kernel's own `rk322x-box.dtb` as long as `fdtget`/`fdtput` are available. Keep
+the fallback anyway — it makes recovery possible if a future base DTB changes
+shape.
+
+### Manual equivalent (reference only)
+
+If you need to do it by hand on a new kernel:
+
+```
+BASE=/boot/dtb/rk322x-box.dtb
+OUT=/boot/dtb/rk322x-box-rgmii-intclk.dtb
+cp "$BASE" "$OUT"
+
+CRU=$(fdtget -t x "$OUT" /clock-controller@110e0000 phandle)
+RGMII=$(fdtget -t x "$OUT" /pinctrl/gmac/rgmii-pins phandle)
+
+fdtput -t s "$OUT" /ethernet@30200000 phy-mode rgmii
+fdtput -t s "$OUT" /ethernet@30200000 clock_in_out output
+fdtput -t x "$OUT" /ethernet@30200000 assigned-clocks \
+       "$CRU" 0x7c "$CRU" 0x7e
+fdtput -t x "$OUT" /ethernet@30200000 assigned-clock-parents \
+       "$CRU" 0x03 "$CRU" 0x7c
+fdtput -t x "$OUT" /ethernet@30200000 assigned-clock-rates \
+       0x7735940 0x7735940
+fdtput -t s "$OUT" /ethernet@30200000 pinctrl-names default
+fdtput -t x "$OUT" /ethernet@30200000 pinctrl-0 "$RGMII"
+fdtput -t x "$OUT" /ethernet@30200000 tx_delay 0x30
+fdtput -t x "$OUT" /ethernet@30200000 rx_delay 0x10
+fdtput -d "$OUT" /ethernet@30200000 phy-handle
+fdtput -d "$OUT" /ethernet@30200000 snps,reset-gpio
+fdtput -r "$OUT" /ethernet@30200000/mdio
+```
+
+> **Important:** `fdtput -t x` parses its input as **hexadecimal**.
+> The 125 MHz rate must be written as `0x7735940`, not decimal `125000000`.
+
+Then edit `/boot/armbianEnv.txt`:
+
+```
+fdtfile=rk322x-box-rgmii-intclk.dtb
+```
+
+And add the write to `/boot/boot.cmd` immediately before `bootz`:
+
+```
+mw.l 0x11000050 0x80000000
+bootz ${kernel_addr_r} ${ramdisk_addr_r} ${fdt_addr_r}
+```
+
+Recompile it:
+
+```
+mkimage -C none -A arm -T script -d /boot/boot.cmd /boot/boot.scr
+```
+
+Reboot. `/boot` is ext4 on this system, so symlinks and normal files work.
+
+---
+
+## 5. Verification
+
+After reboot:
+
+```
+dmesg | grep -iE 'attached PHY|Link is Up|Generic PHY' | tail
+cat /sys/class/net/end0/phydev/phy_id      # expect 0x001cc915 (RTL8211E)
+cat /sys/class/net/end0/speed              # expect 1000
+ip -br addr show end0                      # expect a DHCP address
+ping -c 3 1.1.1.1
+```
+
+A correct boot shows:
+
+```
+mdio_bus stmmac-0:00: attached PHY driver [Generic PHY]
+rk_gmac-dwmac 30200000.ethernet end0: PHY [stmmac-0:00] driver [Generic PHY]
+rk_gmac-dwmac 30200000.ethernet end0: Link is Up - 1Gbps/Full - flow control rx/tx
+```
+
+Check the boot-time pieces:
+
+```
+grep -n 11000050 /boot/boot.cmd
+grep -a -c 11000050 /boot/boot.scr      # expect 1
+grep ^fdtfile /boot/armbianEnv.txt
+fdtget -t s /boot/dtb/rk322x-box-rgmii-intclk.dtb /ethernet@30200000 phy-mode
+systemctl status lima-gmac-fix.service --no-pager
+```
+
+Run the fixer manually at any time; it is safe and idempotent:
+
+```
+/usr/local/sbin/lima-gmac-fix
+```
+
+---
+
+## 6. Surviving system updates
+
+Three layers keep the fix in place:
+
+1. **`DPkg::Post-Invoke`** (`/etc/apt/apt.conf.d/99lima-gmac-fix`)
+   runs the fixer after every apt/dpkg transaction. This is the catch-all for
+   `linux-dtb`, `linux-image`, `armbian-bsp-cli-rk322x-box-*` and anything else
+   that changes `/boot`.
+
+2. **`/etc/kernel/postinst.d/zz-lima-gmac-fix`**
+   runs after a kernel image is configured, in case a kernel package is
+   installed outside a normal apt transaction.
+
+3. **`lima-gmac-fix.service`**
+   runs at every boot and re-asserts the configuration, so an interrupted or
+   unusual upgrade still leaves the next boot correct.
+
+For each new kernel the fixer:
+
+* finds the current DTB directory (following `/boot/dtb`, falling back to the
+  highest `/boot/dtb-*`),
+* regenerates `rk322x-box-rgmii-intclk.dtb` from that kernel's own
+  `rk322x-box.dtb`,
+* falls back to the stored known-good DTB if generation or validation fails,
+* re-points `fdtfile=` in `/boot/armbianEnv.txt`,
+* adds the `GRF` clear to `/boot/boot.cmd` and recompiles `/boot/boot.scr` when
+  needed, and also patches the packaged template
+  `/usr/share/armbian/boot.cmd` so a forced BSP bootstrap keeps the fix.
+
+The script never fails a package transaction: it warns and exits 0.
+
+### After a kernel / DTB upgrade
+
+Reboot, then repeat the verification in section 5. The board DTB is rebuilt
+automatically from the new base DTB; you should not need to do anything else.
+
+If a future base DTB changes the GMAC node name, clock layout or pin groups,
+the fixer will fall back to the stored known-good DTB and print a warning. In
+that case update the transform in `/usr/local/sbin/lima-gmac-fix` (see section
+4) and refresh the fallback DTB.
+
+---
+
+## 7. Rollback
+
+To go back to the stock device tree (Ethernet will stop working on the Lima):
+
+```
+sed -i 's|^fdtfile=.*|fdtfile=rk322x-box.dtb|' /boot/armbianEnv.txt
+```
+
+To also remove the GRF clear:
+
+```
+cp -f /boot/boot.cmd.orig /boot/boot.cmd
+cp -f /boot/boot.scr.orig /boot/boot.scr
+# If no backups exist, delete the "mw.l 0x11000050 0x80000000" line
+# from /boot/boot.cmd and recompile:
+mkimage -C none -A arm -T script -d /boot/boot.cmd /boot/boot.scr
+```
+
+Optionally disable the persistence layer:
+
+```
+systemctl disable --now lima-gmac-fix.service
+rm -f /etc/systemd/system/lima-gmac-fix.service
+rm -f /etc/apt/apt.conf.d/99lima-gmac-fix
+rm -f /etc/kernel/postinst.d/zz-lima-gmac-fix
+systemctl daemon-reload
+```
+
+Then reboot.
+
+---
+
+## 8. Notes and gotchas
+
+* Do **not** force-bind a generic PHY or patch the kernel PHY driver. The
+  problem is a wrong DTB plus a U-Boot register write, not a driver bug.
+* Linux cannot clear `GRF_CON_MUX` itself on this board (OP-TEE blocks the
+  write); the clear must be in the U-Boot boot script.
+* U-Boot re-sets the mux bit on every boot attempt, so the clear must be the
+  last thing before `bootz`.
+* `fdtput -t x` reads numbers as hex.
+* `/boot` is ext4, which is why the `uInitrd` symlink and custom DTB files work
+  normally.
+* The RTL8211E is handled by the generic PHY driver; that is expected and fine.
+* `/tmp` is tmpfs on the target and is cleared on reboot.
+* MAC address is provided by U-Boot (`ethaddr`), currently
+  `3e:88:98:c9:33:5c`. Set a stable MAC in U-Boot if you need one.
+
+---
+
+## 9. Quick reference
+
+```
+# Re-apply the fix now
+/usr/local/sbin/lima-gmac-fix
+
+# What the fixer did / where it is
+ls -l /boot/dtb-*/rk322x-box-rgmii-intclk.dtb
+grep ^fdtfile /boot/armbianEnv.txt
+grep -n 11000050 /boot/boot.cmd
+
+# Health
+cat /sys/class/net/end0/speed
+cat /sys/class/net/end0/phydev/phy_id
+ip -br addr show end0
+ping -c 3 1.1.1.1
+```

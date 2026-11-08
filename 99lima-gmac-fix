@@ -1,0 +1,4 @@
+// Re-apply the Lima RK3229 gigabit Ethernet board configuration after every
+// package operation.  This catches kernel, linux-dtb and BSP upgrades, which
+// install a new /boot/dtb-<version> directory and repoint /boot/dtb.
+DPkg::Post-Invoke { "/usr/local/sbin/lima-gmac-fix --quiet || true"; };

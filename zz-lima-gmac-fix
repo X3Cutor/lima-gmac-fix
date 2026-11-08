@@ -1,0 +1,9 @@
+#!/bin/sh
+# Run after a kernel image is installed.  linux-image-current-rockchip calls
+# every executable in /etc/kernel/postinst.d with the new kernel version and
+# image path as arguments; we ignore both and simply re-apply the board DTB.
+#
+# The apt Post-Invoke hook covers linux-dtb (which repoints /boot/dtb) and BSP
+# upgrades; this hook covers kernel packages in case they are installed alone.
+/usr/local/sbin/lima-gmac-fix --quiet || true
+exit 0

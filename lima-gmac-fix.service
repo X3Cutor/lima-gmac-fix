@@ -1,0 +1,15 @@
+[Unit]
+Description=Apply Lima RK3229 gigabit Ethernet boot configuration
+Documentation=file:///root/LIMA-ETHERNET-FIX.md
+ConditionPathExists=/usr/local/sbin/lima-gmac-fix
+After=local-fs.target
+Before=network-pre.target
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/lima-gmac-fix --quiet
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
