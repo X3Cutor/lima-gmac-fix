@@ -5,10 +5,13 @@ Armbian `rk322x-box`.
 
 The generic `rk322x-box` image is built for a box with an **internal RMII PHY**.
 The Lima has an **external Realtek RTL8211E on RGMII**, so the stock device tree
-and the boot loader both leave Ethernet unusable. On top of that, U-Boot sets
+and the boot loader both leave Ethernet unusable. U-Boot also sets
 `GRF_CON_MUX` bit 15 during its network probe, which routes the MAC's MDIO bus
-to the non-existent internal PHY and hides the RTL8211E. OP-TEE blocks Linux
-from clearing that register, so the fix has to run from the boot script.
+to the non-existent internal PHY and hides the RTL8211E; OP-TEE blocks Linux
+from clearing that register, so the clear has to run from the boot script.
+Finally, the RTL8211E reset line (`GPIO2_D0`, global GPIO 88, active low) is
+left asserted at power-on, so the PHY never answers until the generated DTB
+pulses it during the MDIO probe.
 
 This repository contains a small, idempotent fixer, the boot-time and package
 hooks that keep it applied across kernel/DTB/BSP updates, a known-good fallback
@@ -42,7 +45,7 @@ ping -c 3 1.1.1.1
 | File | Purpose |
 | --- | --- |
 | `install.sh` | One-shot installer for the whole bundle |
-| `lima-gmac-fix` | Idempotent fixer: generates the board DTB, points `armbianEnv.txt` at it, ensures the GRF clear is in `boot.scr` |
+| `lima-gmac-fix` | Idempotent fixer: generates the board DTB (RGMII, CPLL clock, PHY reset), points `armbianEnv.txt` at it, ensures the GRF clear is in `boot.scr` |
 | `rk322x-box-rgmii-intclk.dtb` | Known-good fallback DTB |
 | `99lima-gmac-fix` | apt `DPkg::Post-Invoke` hook (survives package updates) |
 | `zz-lima-gmac-fix` | Kernel `postinst.d` hook |
@@ -54,7 +57,7 @@ ping -c 3 1.1.1.1
 
 See **[LIMA-ETHERNET-FIX.md](LIMA-ETHERNET-FIX.md)** for:
 
-- the full root cause (wrong DTB + U-Boot `GRF_CON_MUX` bit),
+- the full root cause (wrong DTB + U-Boot `GRF_CON_MUX` bit + PHY reset line),
 - the manual `fdtput` / `mkimage` procedure,
 - how the persistence layer works across updates,
 - verification commands,

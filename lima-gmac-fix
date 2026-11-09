@@ -2,7 +2,7 @@
 # lima-gmac-fix - idempotent gigabit-Ethernet fix for the Lima Ultra (RK3229)
 #                  running Armbian rk322x-box.
 #
-# Two independent problems are addressed:
+# Three independent problems are addressed:
 #
 #  1. U-Boot sets GRF_CON_MUX bit 15 (GMAC_INTEGRATED_PHY) during its network
 #     probe.  That routes the MAC's MDIO bus to the non-existent internal PHY,
@@ -15,6 +15,12 @@
 #     an external RTL8211E on RGMII.  We derive a board DTB from the kernel's
 #     own rk322x-box.dtb: phy-mode=rgmii, no phy-handle (let the MAC scan the
 #     MDIO bus), 125 MHz GMAC clock from CPLL, and the rgmii pin group.
+#
+#  3. The RTL8211E reset line is GPIO2_D0 (bank 2, pin 24, global GPIO 88) and
+#     is active low.  Nothing drives it after power-on, so the PHY stays in
+#     reset and the MDIO scan finds nothing.  The generated DTB carries
+#     snps,reset-gpios and snps,reset-delays-us so the stmmac MDIO probe
+#     pulses that line at every boot.
 #
 # This script is safe to run at any time and from package hooks.  It is
 # intentionally non-fatal: it warns and exits 0 even when it cannot do
@@ -39,6 +45,13 @@ GRF_LINE='mw.l 0x11000050 0x80000000'
 SRC_ID_DEFAULT=7c
 MAC_ID=7e
 CPLL_ID=03
+
+# RTL8211E reset: GPIO2_D0 = bank 2 pin 24 = global GPIO 88, active low.
+# Reference reset delays (us): pre-delay, assert delay, deassert delay.
+GPIO2_PIN=18
+GPIO_ACTIVE_LOW=1
+RESET_DELAYS_HEX='0x0 0x2710 0xf4240'
+RESET_DELAYS_TXT='0 2710 f4240'
 
 log() { [ "$QUIET" = 1 ] || printf 'lima-gmac: %s\n' "$*"; }
 warn() { printf 'lima-gmac: WARNING: %s\n' "$*" >&2; }
@@ -87,7 +100,18 @@ generate_dtb() {
 	fi
 	rgmii=$(fdtget -t x "$tmp" /pinctrl/gmac/rgmii-pins phandle 2>/dev/null || true)
 
-	if [ -z "$cru" ] || [ -z "$rgmii" ]; then
+	# Locate the gpio2 controller (holds the PHY reset line).  Prefer the
+	# alias so a future base DTB that renames the node still works.
+	gpio2=""
+	gpio2_path=$(fdtget -t s "$tmp" /aliases gpio2 2>/dev/null || true)
+	if [ -n "$gpio2_path" ]; then
+		gpio2=$(fdtget -t x "$tmp" "$gpio2_path" phandle 2>/dev/null || true)
+	fi
+	if [ -z "$gpio2" ]; then
+		gpio2=$(fdtget -t x "$tmp" /pinctrl/gpio@11130000 phandle 2>/dev/null || true)
+	fi
+
+	if [ -z "$cru" ] || [ -z "$rgmii" ] || [ -z "$gpio2" ]; then
 		rm -f "$tmp"
 		return 1
 	fi
@@ -106,9 +130,19 @@ generate_dtb() {
 	fdtput -t x "$tmp" /ethernet@30200000 tx_delay 0x30 || ok=0
 	fdtput -t x "$tmp" /ethernet@30200000 rx_delay 0x10 || ok=0
 
+	# Pulse the external RTL8211E reset at every MDIO probe.  With
+	# GPIO_ACTIVE_LOW set, stmmac's mdio reset sequence asserts (logical 1,
+	# physical low), waits, then deasserts (logical 0, physical high).
+	fdtput -t x "$tmp" /ethernet@30200000 snps,reset-gpios \
+		"$gpio2" "$GPIO2_PIN" "$GPIO_ACTIVE_LOW" || ok=0
+	# shellcheck disable=SC2086
+	fdtput -t x "$tmp" /ethernet@30200000 snps,reset-delays-us \
+		$RESET_DELAYS_HEX || ok=0
+
 	# The generic DTB points at an internal PHY; drop it so the MAC scans MDIO.
 	fdtput -d "$tmp" /ethernet@30200000 phy-handle 2>/dev/null || true
 	fdtput -d "$tmp" /ethernet@30200000 snps,reset-gpio 2>/dev/null || true
+	fdtput -d "$tmp" /ethernet@30200000 snps,reset-active-low 2>/dev/null || true
 	if fdtget -l "$tmp" /ethernet@30200000 2>/dev/null | grep -qx mdio; then
 		fdtput -r "$tmp" /ethernet@30200000/mdio 2>/dev/null || true
 	fi
@@ -118,8 +152,12 @@ generate_dtb() {
 		vmode=$(fdtget -t s "$tmp" /ethernet@30200000 phy-mode 2>/dev/null || true)
 		vclk=$(fdtget -t s "$tmp" /ethernet@30200000 clock_in_out 2>/dev/null || true)
 		vrate=$(fdtget -t x "$tmp" /ethernet@30200000 assigned-clock-rates 2>/dev/null || true)
+		vrst=$(fdtget -t x "$tmp" /ethernet@30200000 snps,reset-gpios 2>/dev/null || true)
+		vdel=$(fdtget -t x "$tmp" /ethernet@30200000 snps,reset-delays-us 2>/dev/null || true)
 		if [ "$vmode" = rgmii ] && [ "$vclk" = output ] &&
-		   [ "$vrate" = "7735940 7735940" ]; then
+		   [ "$vrate" = "7735940 7735940" ] &&
+		   [ "$vrst" = "$gpio2 $GPIO2_PIN $GPIO_ACTIVE_LOW" ] &&
+		   [ "$vdel" = "$RESET_DELAYS_TXT" ]; then
 			ok=1
 		else
 			ok=0

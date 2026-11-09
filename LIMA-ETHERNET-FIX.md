@@ -16,17 +16,19 @@ verify or roll it back.
 The generic Armbian `rk322x-box` image boots, but Ethernet never comes up:
 
 * U-Boot prints `Could not get PHY for ethernet@30200000: addr -1`.
-* Linux has `end0`/`eth0` but no carrier, no DHCP lease.
+* Linux may have `end0`/`eth0` with no carrier, or no Ethernet interface at all
+  when the MDIO scan finds no PHY.
 * `dmesg` shows no `Link is Up` for `rk_gmac-dwmac`.
-* Sometimes the MDIO bus shows only `unbound` PHY devices.
+* Sometimes the MDIO bus shows only `unbound` PHY devices, or no devices.
 
 The generic image is written for a different RK322x box variant that uses an
 **internal RMII PHY**. The Lima Ultra uses an **external RTL8211E on RGMII**,
-so the stock device tree and the boot loader both misconfigure the MAC.
+so the stock device tree and the boot loader both misconfigure the MAC. The
+PHY's reset line is also left asserted, which keeps it invisible entirely.
 
 ---
 
-## 2. Root cause (two independent problems)
+## 2. Root cause (three independent problems)
 
 ### 2.1 Wrong device tree
 
@@ -75,14 +77,42 @@ Observed transition: `0x8116` → `0x0116`.
 Every `boot` / `bootflow scan` in U-Boot re-runs the network probe and sets the
 bit again, so the clear must be part of `/boot/boot.scr`, just before `bootz`.
 
+### 2.3 PHY reset line is held asserted
+
+The RTL8211E's reset input is wired to **`GPIO2_D0`** — GPIO bank 2, pin 24,
+global **GPIO 88** — and is **active low**. After power-on nothing drives that
+pin, so it floats/reads low and the PHY stays in reset. The MDIO scan then sees
+no device at all, which is why merely fixing the mux and the DTB is not enough.
+
+The 6.18 `stmmac` driver supports the standard `snps,reset-gpios` binding. When
+the MDIO bus has no explicit `phy-handle`/`mdio` node (the legacy-scan path the
+Lima uses), the driver runs this sequence on every probe:
+
+1. assert reset (logical 1 → physical low),
+2. wait `snps,reset-delays-us[1]`,
+3. deassert reset (logical 0 → physical high),
+4. wait `snps,reset-delays-us[2]`.
+
+The generated DTB therefore contains:
+
+```
+snps,reset-gpios     = <&gpio2 24 GPIO_ACTIVE_LOW>
+snps,reset-delays-us = <0 10000 1000000>
+```
+
+This makes the kernel pulse the PHY reset at every boot; no manual
+`/sys/class/gpio` poking is needed. The old `snps,reset-gpio` /
+`snps,reset-active-low` properties are removed from the generated DTB because
+current kernels no longer parse them.
+
 ---
 
 ## 3. Installed files
 
 | Path | Purpose |
 | --- | --- |
-| `/usr/local/sbin/lima-gmac-fix` | Idempotent fixer: regenerates the board DTB, points `armbianEnv.txt` at it, ensures the GRF clear is in the boot script. |
-| `/usr/local/share/lima-gmac/rk322x-box-rgmii-intclk.dtb` | Known-good fallback DTB, used if regeneration from a future base DTB fails. |
+| `/usr/local/sbin/lima-gmac-fix` | Idempotent fixer: regenerates the board DTB (RGMII, CPLL clock, PHY reset), points `armbianEnv.txt` at it, ensures the GRF clear is in the boot script. |
+| `/usr/local/share/lima-gmac/rk322x-box-rgmii-intclk.dtb` | Known-good fallback DTB (includes `snps,reset-gpios`), used if regeneration from a future base DTB fails. |
 | `/boot/dtb-<version>/rk322x-box-rgmii-intclk.dtb` | Generated board DTB for the running kernel. |
 | `/boot/boot.cmd` | Contains `mw.l 0x11000050 0x80000000` immediately before `bootz`. |
 | `/boot/boot.scr` | Compiled `boot.cmd` (what U-Boot actually executes). |
@@ -152,6 +182,7 @@ cp "$BASE" "$OUT"
 
 CRU=$(fdtget -t x "$OUT" /clock-controller@110e0000 phandle)
 RGMII=$(fdtget -t x "$OUT" /pinctrl/gmac/rgmii-pins phandle)
+GPIO2=$(fdtget -t x "$OUT" /pinctrl/gpio@11130000 phandle)
 
 fdtput -t s "$OUT" /ethernet@30200000 phy-mode rgmii
 fdtput -t s "$OUT" /ethernet@30200000 clock_in_out output
@@ -165,13 +196,19 @@ fdtput -t s "$OUT" /ethernet@30200000 pinctrl-names default
 fdtput -t x "$OUT" /ethernet@30200000 pinctrl-0 "$RGMII"
 fdtput -t x "$OUT" /ethernet@30200000 tx_delay 0x30
 fdtput -t x "$OUT" /ethernet@30200000 rx_delay 0x10
+fdtput -t x "$OUT" /ethernet@30200000 snps,reset-gpios \
+       "$GPIO2" 0x18 0x1
+fdtput -t x "$OUT" /ethernet@30200000 snps,reset-delays-us \
+       0x0 0x2710 0xf4240
 fdtput -d "$OUT" /ethernet@30200000 phy-handle
 fdtput -d "$OUT" /ethernet@30200000 snps,reset-gpio
+fdtput -d "$OUT" /ethernet@30200000 snps,reset-active-low
 fdtput -r "$OUT" /ethernet@30200000/mdio
 ```
 
 > **Important:** `fdtput -t x` parses its input as **hexadecimal**.
 > The 125 MHz rate must be written as `0x7735940`, not decimal `125000000`.
+> GPIO2 pin 24 is therefore `0x18`, and `GPIO_ACTIVE_LOW` is `1`.
 
 Then edit `/boot/armbianEnv.txt`:
 
@@ -223,7 +260,19 @@ grep -n 11000050 /boot/boot.cmd
 grep -a -c 11000050 /boot/boot.scr      # expect 1
 grep ^fdtfile /boot/armbianEnv.txt
 fdtget -t s /boot/dtb/rk322x-box-rgmii-intclk.dtb /ethernet@30200000 phy-mode
+fdtget -t x /boot/dtb/rk322x-box-rgmii-intclk.dtb /ethernet@30200000 snps,reset-gpios
+fdtget -t x /boot/dtb/rk322x-box-rgmii-intclk.dtb /ethernet@30200000 snps,reset-delays-us
 systemctl status lima-gmac-fix.service --no-pager
+
+# expect (gpio2 phandle may differ on another kernel):
+#   66 18 1
+#   0 2710 f4240
+```
+
+The reset line must not be claimed by a leftover manual export. Check:
+
+```
+ls /sys/class/gpio/            # gpio88 should not be listed
 ```
 
 Run the fixer manually at any time; it is safe and idempotent:
@@ -256,7 +305,9 @@ For each new kernel the fixer:
 * finds the current DTB directory (following `/boot/dtb`, falling back to the
   highest `/boot/dtb-*`),
 * regenerates `rk322x-box-rgmii-intclk.dtb` from that kernel's own
-  `rk322x-box.dtb`,
+  `rk322x-box.dtb`, including `snps,reset-gpios` for the RTL8211E reset line,
+* validates the regenerated DTB (RGMII mode, CPLL 125 MHz clock, reset GPIO and
+  delays) before installing it,
 * falls back to the stored known-good DTB if generation or validation fails,
 * re-points `fdtfile=` in `/boot/armbianEnv.txt`,
 * adds the `GRF` clear to `/boot/boot.cmd` and recompiles `/boot/boot.scr` when
@@ -312,7 +363,12 @@ Then reboot.
 ## 8. Notes and gotchas
 
 * Do **not** force-bind a generic PHY or patch the kernel PHY driver. The
-  problem is a wrong DTB plus a U-Boot register write, not a driver bug.
+  problem is a wrong DTB, a U-Boot register write, and an undriven PHY reset
+  line — not a driver bug.
+* The RTL8211E reset line is GPIO 88 (`GPIO2_D0`) and is active low. Do not
+  leave a manual `echo 88 > /sys/class/gpio/export` in place: the kernel's
+  GPIO request will then fail and the DTB reset sequence cannot toggle the
+  pin. Unexport it before rebooting.
 * Linux cannot clear `GRF_CON_MUX` itself on this board (OP-TEE blocks the
   write); the clear must be in the U-Boot boot script.
 * U-Boot re-sets the mux bit on every boot attempt, so the clear must be the
@@ -337,6 +393,7 @@ Then reboot.
 ls -l /boot/dtb-*/rk322x-box-rgmii-intclk.dtb
 grep ^fdtfile /boot/armbianEnv.txt
 grep -n 11000050 /boot/boot.cmd
+fdtget -t x /boot/dtb/rk322x-box-rgmii-intclk.dtb /ethernet@30200000 snps,reset-gpios
 
 # Health
 cat /sys/class/net/end0/speed
