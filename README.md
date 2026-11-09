@@ -73,12 +73,13 @@ Three layers keep the fix in place:
 
 For each new kernel the fixer regenerates the board DTB from that kernel's own
 `rk322x-box.dtb`, falling back to the stored known-good DTB if generation
-fails.
+fails. DTB and `boot.scr` replacements are atomic (temp file + rename), so a
+power loss cannot leave a truncated file that would stop U-Boot from booting.
 
 ## Tested on
 
 - Lima Ultra / P2-HD, RK3229, 512 MB RAM, 8 GB eMMC
-- Armbian community 26.11.0-trunk.120 (Trixie), kernel `6.18.60-current-rockchip`, armv7l
+- Armbian community 26.11.0-trunk.126 (Trixie), kernel `6.18.62-current-rockchip`, armv7l
 - External RTL8211E, RGMII, 1 Gbit/s
 
 No warranty. Use at your own risk.

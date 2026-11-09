@@ -316,6 +316,47 @@ For each new kernel the fixer:
 
 The script never fails a package transaction: it warns and exits 0.
 
+### Crash-safe writes
+
+The fixer replaces the DTB and `boot.scr` by writing a temporary file in the
+same directory, syncing it, and renaming it over the target. A power cut during
+an update therefore leaves either the previous complete file or the new
+complete file — never a truncated one. Concurrent runs (boot service, apt hook,
+kernel hook) are serialised with `flock`, stale temporary files are removed on
+the next run, and identical DTB output is not rewritten (less eMMC wear).
+
+This matters on a board without a battery-backed clock or a controlled
+shutdown: an earlier revision used `install` directly on the destination, so
+pulling power at the wrong moment could leave a zero-length
+`rk322x-box-rgmii-intclk.dtb`. U-Boot then failed with `FDT_ERR_BADMAGIC` and
+stopped at the `=>` prompt instead of booting Linux.
+
+### Recovery if the board stops at `=>`
+
+First check whether autoboot was simply interrupted. `bootdelay=1` means any
+serial traffic during power-on stops the countdown; in that case `boot` at the
+prompt continues normally.
+
+If `bootflow scan` reports `Failed to load '/boot/dtb/...dtb'` or
+`FDT_ERR_BADMAGIC`, boot once with the known-good DTB from the other DTB
+directory:
+
+```
+load mmc 1:1 ${ramdisk_addr_r} /boot/uInitrd
+load mmc 1:1 ${kernel_addr_r} /boot/zImage
+load mmc 1:1 ${fdt_addr_r} /boot/dtb-<other-version>/rk322x-box-rgmii-intclk.dtb
+fdt addr ${fdt_addr_r}
+fdt resize 65536
+load mmc 1:1 ${load_addr} /boot/dtb/overlay/rk322x-fixup.scr
+source ${load_addr}
+mw.l 0x11000050 0x80000000
+bootz ${kernel_addr_r} ${ramdisk_addr_r} ${fdt_addr_r}
+```
+
+Then log in and rerun `/usr/local/sbin/lima-gmac-fix`; it regenerates the
+current kernel's DTB atomically. Reboot and confirm the board reaches Linux
+without serial interaction.
+
 ### After a kernel / DTB upgrade
 
 Reboot, then repeat the verification in section 5. The board DTB is rebuilt

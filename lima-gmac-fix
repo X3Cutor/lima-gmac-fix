@@ -56,6 +56,50 @@ RESET_DELAYS_TXT='0 2710 f4240'
 log() { [ "$QUIET" = 1 ] || printf 'lima-gmac: %s\n' "$*"; }
 warn() { printf 'lima-gmac: WARNING: %s\n' "$*" >&2; }
 
+# Serialise the boot service and the apt/kernel hooks.  Without this two
+# copies could race while replacing the DTB or boot.scr.
+LOCKED=0
+if command -v flock >/dev/null 2>&1; then
+	exec 9>/run/lima-gmac-fix.lock 2>/dev/null || true
+	if flock -w 60 9 2>/dev/null; then
+		LOCKED=1
+	else
+		warn "could not acquire lock; continuing"
+	fi
+else
+	LOCKED=1
+fi
+
+# Drop leftovers from an interrupted run.  Safe now that concurrent runs are
+# serialised; a stale temp file must never be mistaken for the real DTB.
+if [ "$LOCKED" = 1 ]; then
+	find /boot -maxdepth 2 -name '.lima-gmac.*' -type f -delete 2>/dev/null || true
+fi
+
+# Copy $1 over $2 atomically.  The temporary file is created next to the
+# destination so the final rename stays on one filesystem; a power loss leaves
+# either the old complete file or the new complete file, never a truncated one.
+atomic_install() {
+	src=$1
+	dst=$2
+	mode=${3:-0644}
+	dir=$(dirname "$dst")
+
+	tmp=$(mktemp "$dir/.lima-gmac.XXXXXX" 2>/dev/null) || return 1
+	if ! cp -f "$src" "$tmp"; then
+		rm -f "$tmp"
+		return 1
+	fi
+	chmod "$mode" "$tmp" 2>/dev/null || true
+	sync "$tmp" 2>/dev/null || sync
+	if ! mv -f "$tmp" "$dst"; then
+		rm -f "$tmp"
+		return 1
+	fi
+	sync "$dir" 2>/dev/null || sync
+	return 0
+}
+
 # ---------------------------------------------------------------- DTB locate
 DTB_DIR=$(readlink -f /boot/dtb 2>/dev/null || true)
 if [ -z "${DTB_DIR:-}" ] || [ ! -d "$DTB_DIR" ]; then
@@ -164,9 +208,16 @@ generate_dtb() {
 		fi
 	fi
 
-	if [ "$ok" = 1 ] && install -m 0644 "$tmp" "$out"; then
-		rm -f "$tmp"
-		return 0
+	if [ "$ok" = 1 ]; then
+		# Avoid rewriting an identical file on every boot (eMMC wear).
+		if [ -f "$out" ] && cmp -s "$tmp" "$out"; then
+			rm -f "$tmp"
+			return 0
+		fi
+		if atomic_install "$tmp" "$out" 0644; then
+			rm -f "$tmp"
+			return 0
+		fi
 	fi
 	rm -f "$tmp"
 	return 1
@@ -178,8 +229,13 @@ if [ -n "${DTB_DIR:-}" ] && [ -d "$DTB_DIR" ]; then
 	if generate_dtb "$BASE" "$OUT"; then
 		log "generated $OUT from $(basename "$BASE")"
 	elif [ -f "$GOOD_DTB" ]; then
-		install -m 0644 "$GOOD_DTB" "$OUT" &&
+		if [ -f "$OUT" ] && cmp -s "$GOOD_DTB" "$OUT"; then
+			warn "could not regenerate from $BASE; stored known-good DTB already in place"
+		elif atomic_install "$GOOD_DTB" "$OUT" 0644; then
 			warn "could not regenerate from $BASE; installed stored known-good DTB"
+		else
+			warn "could not regenerate from $BASE; failed to install stored known-good DTB"
+		fi
 	else
 		warn "could not generate $DTB_NAME and no stored fallback exists"
 	fi
@@ -218,9 +274,20 @@ patch_bootcmd "$TEMPLATE"
 if [ -f "$CMD" ] && command -v mkimage >/dev/null 2>&1; then
 	if [ ! -f "$SCR" ] || ! grep -aqF "$GRF_LINE" "$SCR" ||
 	   [ "$CMD" -nt "$SCR" ]; then
-		if mkimage -C none -A arm -T script -d "$CMD" "$SCR" >/dev/null 2>&1; then
-			log "regenerated $SCR"
+		tmp=$(mktemp /boot/.lima-gmac.XXXXXX 2>/dev/null) || tmp=""
+		if [ -n "$tmp" ] &&
+		   mkimage -C none -A arm -T script -d "$CMD" "$tmp" >/dev/null 2>&1; then
+			chmod 0644 "$tmp" 2>/dev/null || true
+			sync "$tmp" 2>/dev/null || sync
+			if mv -f "$tmp" "$SCR"; then
+				sync /boot 2>/dev/null || sync
+				log "regenerated $SCR"
+			else
+				rm -f "$tmp"
+				warn "failed to replace $SCR"
+			fi
 		else
+			[ -n "$tmp" ] && rm -f "$tmp"
 			warn "mkimage failed to regenerate $SCR"
 		fi
 	fi
