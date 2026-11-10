@@ -72,9 +72,42 @@ fi
 
 # Drop leftovers from an interrupted run.  Safe now that concurrent runs are
 # serialised; a stale temp file must never be mistaken for the real DTB.
+# .armbianEnv.txt.* files are debris from the old sed -i implementation.
 if [ "$LOCKED" = 1 ]; then
 	find /boot -maxdepth 2 -name '.lima-gmac.*' -type f -delete 2>/dev/null || true
+	find /boot -maxdepth 1 -name '.armbianEnv.txt.*' -type f -delete 2>/dev/null || true
 fi
+
+WROTE=0
+PREV_FILES=""
+FROZEN=0
+
+# U-Boot's read-only ext4 driver cannot replay the journal.  If power is lost
+# before the journal is checkpointed, U-Boot reads the previous directory
+# entries; those entries must still point at the previous complete file rather
+# than at a freed inode that has been recycled for something else.  Keeping a
+# hard link to the old inode until the checkpoint prevents that recycling.
+link_prev() {
+	dst=$1
+	[ -e "$dst" ] || return 0
+	dir=$(dirname "$dst")
+	prev="$dir/.lima-gmac.prev.$(basename "$dst")"
+	ln -f "$dst" "$prev" 2>/dev/null || return 0
+	PREV_FILES="$PREV_FILES $prev"
+}
+
+drop_prevs() {
+	for p in $PREV_FILES; do rm -f "$p"; done
+	PREV_FILES=""
+}
+
+cleanup_frozen() {
+	if [ "$FROZEN" = 1 ]; then
+		fsfreeze -u / 2>/dev/null || true
+		FROZEN=0
+	fi
+}
+trap cleanup_frozen EXIT HUP INT TERM
 
 # Copy $1 over $2 atomically.  The temporary file is created next to the
 # destination so the final rename stays on one filesystem; a power loss leaves
@@ -92,12 +125,38 @@ atomic_install() {
 	fi
 	chmod "$mode" "$tmp" 2>/dev/null || true
 	sync "$tmp" 2>/dev/null || sync
+	link_prev "$dst"
 	if ! mv -f "$tmp" "$dst"; then
 		rm -f "$tmp"
 		return 1
 	fi
 	sync "$dir" 2>/dev/null || sync
+	WROTE=1
 	return 0
+}
+
+# Flush and checkpoint the journal so the files written above are visible to
+# U-Boot on the next cold boot.  fsfreeze is the only portable userspace way to
+# force an ext4 checkpoint; it is held only for the duration of the flush.
+checkpoint_boot() {
+	[ "$WROTE" = 1 ] || return 0
+	sync 2>/dev/null || true
+	if command -v fsfreeze >/dev/null 2>&1; then
+		if timeout 15 fsfreeze -f / 2>/dev/null; then
+			FROZEN=1
+			if timeout 15 fsfreeze -u / 2>/dev/null; then
+				FROZEN=0
+				drop_prevs
+			else
+				warn "could not unfreeze /; EXIT trap will retry"
+			fi
+		else
+			warn "could not freeze /; retaining previous-file links until next boot"
+		fi
+	else
+		warn "fsfreeze not found; retaining previous-file links until next boot"
+	fi
+	sync 2>/dev/null || true
 }
 
 # ---------------------------------------------------------------- DTB locate
@@ -244,27 +303,108 @@ else
 fi
 
 # ------------------------------------------------------ point armbianEnv at it
+# Rewrite only when the value is actually wrong.  Every unnecessary write to
+# /boot is one more transaction that U-Boot might see in an unreplayed journal
+# state after a power cut.
 if [ -f "$ENV" ]; then
-	if grep -q '^fdtfile=' "$ENV"; then
-		sed -i "s|^fdtfile=.*|fdtfile=$DTB_NAME|" "$ENV"
-	else
-		printf 'fdtfile=%s\n' "$DTB_NAME" >>"$ENV"
+	current_fdt=$(sed -n 's/^fdtfile=//p' "$ENV" | head -n 1)
+	if [ "$current_fdt" != "$DTB_NAME" ]; then
+		tmp=$(mktemp /boot/.lima-gmac.XXXXXX 2>/dev/null) || tmp=""
+		if [ -n "$tmp" ]; then
+			if grep -q '^fdtfile=' "$ENV"; then
+				sed "s|^fdtfile=.*|fdtfile=$DTB_NAME|" "$ENV" >"$tmp"
+			else
+				cat "$ENV" >"$tmp"
+				printf 'fdtfile=%s\n' "$DTB_NAME" >>"$tmp"
+			fi
+			chmod --reference="$ENV" "$tmp" 2>/dev/null || chmod 0644 "$tmp" 2>/dev/null || true
+			chown --reference="$ENV" "$tmp" 2>/dev/null || true
+			sync "$tmp" 2>/dev/null || sync
+			link_prev "$ENV"
+			if mv -f "$tmp" "$ENV"; then
+				sync /boot 2>/dev/null || sync
+				WROTE=1
+				log "set fdtfile=$DTB_NAME in $ENV"
+			else
+				rm -f "$tmp"
+				warn "failed to update $ENV"
+			fi
+		else
+			warn "could not create temp file for $ENV"
+		fi
 	fi
 else
 	warn "$ENV not found; cannot set fdtfile"
 fi
 
 # ------------------------------------------- clear GRF mux before kernel boot
+# Also add a fallback for the case where U-Boot could not read/replay
+# armbianEnv.txt: use the partition's PARTUUID for root and the generated DTB
+# instead of the built-in defaults (/dev/mmcblk0p1 and rk322x-box.dtb).
+FALLBACK_MARK='# lima-gmac: fallback if armbianEnv.txt could not be read'
 patch_bootcmd() {
 	f=$1
 	[ -f "$f" ] || return 0
-	grep -qF "$GRF_LINE" "$f" && return 0
-	if grep -q '^bootz ' "$f"; then
-		sed -i "s|^bootz |$GRF_LINE\nbootz |" "$f" && log "patched $f"
-	else
-		warn "$f has no 'bootz' line; not patching"
+
+	need_grf=0
+	if ! grep -qF "$GRF_LINE" "$f"; then
+		if ! grep -q '^bootz ' "$f"; then
+			warn "$f has no 'bootz' line; not patching"
+			return 1
+		fi
+		need_grf=1
+	fi
+
+	need_fb=0
+	if ! grep -qF "$FALLBACK_MARK" "$f"; then
+		if ! grep -q '^setenv bootargs ' "$f"; then
+			warn "$f has no 'setenv bootargs' line; not patching fallback"
+		else
+			need_fb=1
+		fi
+	fi
+
+	[ "$need_grf" = 1 ] || [ "$need_fb" = 1 ] || return 0
+
+	tmp=$(mktemp "$(dirname "$f")/.lima-gmac.XXXXXX" 2>/dev/null) || return 1
+	if ! awk -v grf="$GRF_LINE" -v mark="$FALLBACK_MARK" \
+		-v need_grf="$need_grf" -v need_fb="$need_fb" '
+		/^bootz / {
+			if ((need_grf+0) && !dg) { print grf; dg=1 }
+		}
+		/^setenv bootargs / {
+			if ((need_fb+0) && !df) {
+				print mark
+				print "if test -n \"${partuuid}\" && test \"${rootdev}\" = \"/dev/mmcblk0p1\"; then"
+				print "\tsetenv rootdev \"PARTUUID=${partuuid}\""
+				print "fi"
+				print "if test -e ${devtype} ${devnum} ${prefix}dtb/rk322x-box-rgmii-intclk.dtb; then"
+				print "\tsetenv fdtfile \"rk322x-box-rgmii-intclk.dtb\""
+				print "fi"
+				df=1
+			}
+		}
+		{ print }
+	' "$f" >"$tmp"; then
+		rm -f "$tmp"
+		warn "failed to patch $f"
 		return 1
 	fi
+
+	chmod --reference="$f" "$tmp" 2>/dev/null || chmod 0644 "$tmp" 2>/dev/null || true
+	chown --reference="$f" "$tmp" 2>/dev/null || true
+	sync "$tmp" 2>/dev/null || sync
+	link_prev "$f"
+	if mv -f "$tmp" "$f"; then
+		sync "$(dirname "$f")" 2>/dev/null || sync
+		WROTE=1
+		log "patched $f"
+	else
+		rm -f "$tmp"
+		warn "failed to replace $f"
+		return 1
+	fi
+	return 0
 }
 
 patch_bootcmd "$CMD"
@@ -273,18 +413,25 @@ patch_bootcmd "$TEMPLATE"
 
 if [ -f "$CMD" ] && command -v mkimage >/dev/null 2>&1; then
 	if [ ! -f "$SCR" ] || ! grep -aqF "$GRF_LINE" "$SCR" ||
+	   ! grep -aqF "$FALLBACK_MARK" "$SCR" ||
 	   [ "$CMD" -nt "$SCR" ]; then
 		tmp=$(mktemp /boot/.lima-gmac.XXXXXX 2>/dev/null) || tmp=""
 		if [ -n "$tmp" ] &&
 		   mkimage -C none -A arm -T script -d "$CMD" "$tmp" >/dev/null 2>&1; then
-			chmod 0644 "$tmp" 2>/dev/null || true
-			sync "$tmp" 2>/dev/null || sync
-			if mv -f "$tmp" "$SCR"; then
-				sync /boot 2>/dev/null || sync
-				log "regenerated $SCR"
-			else
+			if [ -f "$SCR" ] && cmp -s "$tmp" "$SCR"; then
 				rm -f "$tmp"
-				warn "failed to replace $SCR"
+			else
+				chmod 0644 "$tmp" 2>/dev/null || true
+				sync "$tmp" 2>/dev/null || sync
+				link_prev "$SCR"
+				if mv -f "$tmp" "$SCR"; then
+					sync /boot 2>/dev/null || sync
+					WROTE=1
+					log "regenerated $SCR"
+				else
+					rm -f "$tmp"
+					warn "failed to replace $SCR"
+				fi
 			fi
 		else
 			[ -n "$tmp" ] && rm -f "$tmp"
@@ -292,5 +439,8 @@ if [ -f "$CMD" ] && command -v mkimage >/dev/null 2>&1; then
 		fi
 	fi
 fi
+
+# Make the writes visible to a bootloader that cannot replay the ext4 journal.
+checkpoint_boot
 
 exit 0

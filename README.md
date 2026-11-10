@@ -76,10 +76,26 @@ For each new kernel the fixer regenerates the board DTB from that kernel's own
 fails. DTB and `boot.scr` replacements are atomic (temp file + rename), so a
 power loss cannot leave a truncated file that would stop U-Boot from booting.
 
+U-Boot's ext4 reader **does not replay the filesystem journal**. After an
+unclean power cut it can therefore see the previous directory entries, which
+may point at an inode that Linux has already freed and reused — for example
+resolving `/boot/armbianEnv.txt` to an unrelated file. The fixer protects
+against this by keeping a hard link to each file it replaces, then forcing an
+ext4 checkpoint with `fsfreeze -f / && fsfreeze -u /` before dropping those
+links. It only does this when it actually changed something, so a normal boot
+is write-free. As a second line of defence, `boot.cmd` falls back to
+`root=PARTUUID=…` and the generated DTB when `armbianEnv.txt` cannot be read.
+See [LIMA-ETHERNET-FIX.md](LIMA-ETHERNET-FIX.md#crash-safe-writes-and-the-uboot-journal-limitation)
+for the failure mode and recovery procedure.
+
 ## Tested on
 
 - Lima Ultra / P2-HD, RK3229, 512 MB RAM, 8 GB eMMC
 - Armbian community 26.11.0-trunk.126 (Trixie), kernel `6.18.62-current-rockchip`, armv7l
 - External RTL8211E, RGMII, 1 Gbit/s
+- 20-phase cold power-cut matrix: boot-phase cuts from 1 s to 24 s,
+  double and rapid cycles, a cut during a direct-I/O eMMC write, DTB
+  regeneration during boot, a cut immediately after a checkpointed update,
+  and an unreadable `armbianEnv.txt` booting through the PARTUUID fallback
 
 No warranty. Use at your own risk.

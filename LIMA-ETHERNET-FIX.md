@@ -2,8 +2,9 @@
 
 Board: Lima P2-HD / Ultra, Rockchip RK3229, external Realtek **RTL8211E** PHY
 on **RGMII**, advertised 1 Gbit/s.
-Tested system: Armbian community 26.11.0-trunk.120 (Trixie),
-kernel `6.18.60-current-rockchip`, armv7l.
+Tested system: Armbian community 26.11.0-trunk.126 (Trixie),
+kernel `6.18.62-current-rockchip`, armv7l.
+(First developed on 26.11.0-trunk.120, kernel `6.18.60-current-rockchip`.)
 
 This document describes the problem, the fix, the installed persistence layer,
 how to apply the fix to any future Armbian `rk322x-box` system, and how to
@@ -114,7 +115,7 @@ current kernels no longer parse them.
 | `/usr/local/sbin/lima-gmac-fix` | Idempotent fixer: regenerates the board DTB (RGMII, CPLL clock, PHY reset), points `armbianEnv.txt` at it, ensures the GRF clear is in the boot script. |
 | `/usr/local/share/lima-gmac/rk322x-box-rgmii-intclk.dtb` | Known-good fallback DTB (includes `snps,reset-gpios`), used if regeneration from a future base DTB fails. |
 | `/boot/dtb-<version>/rk322x-box-rgmii-intclk.dtb` | Generated board DTB for the running kernel. |
-| `/boot/boot.cmd` | Contains `mw.l 0x11000050 0x80000000` immediately before `bootz`. |
+| `/boot/boot.cmd` | Contains `mw.l 0x11000050 0x80000000` immediately before `bootz`, plus a fallback that uses `root=PARTUUID=…` and the generated DTB if `armbianEnv.txt` cannot be read. |
 | `/boot/boot.scr` | Compiled `boot.cmd` (what U-Boot actually executes). |
 | `/boot/armbianEnv.txt` | Contains `fdtfile=rk322x-box-rgmii-intclk.dtb`. |
 | `/etc/apt/apt.conf.d/99lima-gmac-fix` | `DPkg::Post-Invoke` hook, runs the fixer after every package operation. |
@@ -258,6 +259,7 @@ Check the boot-time pieces:
 ```
 grep -n 11000050 /boot/boot.cmd
 grep -a -c 11000050 /boot/boot.scr      # expect 1
+grep -a -c 'lima-gmac: fallback' /boot/boot.scr   # expect 1
 grep ^fdtfile /boot/armbianEnv.txt
 fdtget -t s /boot/dtb/rk322x-box-rgmii-intclk.dtb /ethernet@30200000 phy-mode
 fdtget -t x /boot/dtb/rk322x-box-rgmii-intclk.dtb /ethernet@30200000 snps,reset-gpios
@@ -310,20 +312,22 @@ For each new kernel the fixer:
   delays) before installing it,
 * falls back to the stored known-good DTB if generation or validation fails,
 * re-points `fdtfile=` in `/boot/armbianEnv.txt`,
-* adds the `GRF` clear to `/boot/boot.cmd` and recompiles `/boot/boot.scr` when
-  needed, and also patches the packaged template
+* adds the `GRF` clear to `/boot/boot.cmd`, adds the `PARTUUID`/generated-DTB
+  fallback for an unreadable `armbianEnv.txt`, and recompiles `/boot/boot.scr`
+  when needed, and also patches the packaged template
   `/usr/share/armbian/boot.cmd` so a forced BSP bootstrap keeps the fix.
 
 The script never fails a package transaction: it warns and exits 0.
 
-### Crash-safe writes
+### Crash-safe writes and the U-Boot journal limitation
 
-The fixer replaces the DTB and `boot.scr` by writing a temporary file in the
-same directory, syncing it, and renaming it over the target. A power cut during
-an update therefore leaves either the previous complete file or the new
-complete file — never a truncated one. Concurrent runs (boot service, apt hook,
-kernel hook) are serialised with `flock`, stale temporary files are removed on
-the next run, and identical DTB output is not rewritten (less eMMC wear).
+The fixer replaces the DTB, `boot.cmd` and `boot.scr` by writing a temporary
+file in the same directory, syncing it, and renaming it over the target. A
+power cut during an update therefore leaves either the previous complete file
+or the new complete file — never a truncated one. Concurrent runs (boot
+service, apt hook, kernel hook) are serialised with `flock`, stale temporary
+files are removed on the next run, and identical output is not rewritten, so a
+normal boot performs no writes to `/boot` at all.
 
 This matters on a board without a battery-backed clock or a controlled
 shutdown: an earlier revision used `install` directly on the destination, so
@@ -331,15 +335,66 @@ pulling power at the wrong moment could leave a zero-length
 `rk322x-box-rgmii-intclk.dtb`. U-Boot then failed with `FDT_ERR_BADMAGIC` and
 stopped at the `=>` prompt instead of booting Linux.
 
+Atomic replacement alone is not sufficient on ext4, because **U-Boot's ext4
+reader cannot replay the filesystem journal**. If power is lost before the
+journal has been checkpointed, U-Boot reads the *previous* directory state.
+That is normally harmless, but the files replaced by the fixer are unlinked by
+the rename; Linux may immediately reuse their inodes for unrelated files. A
+stale directory entry then points at the wrong data. Observed symptoms are:
+
+* `Failed to load '/boot/dtb/…dtb'` or `FDT_ERR_BADMAGIC`,
+* `Read outside partition`,
+* an apparently unreadable `armbianEnv.txt` (in one case U-Boot loaded 493
+  bytes of an unrelated `/etc/logrotate.conf` instead), leaving the default
+  `root=/dev/mmcblk0p1` and `fdtfile=rk322x-box.dtb`,
+* stopping at the `=>` prompt.
+
+The fixer therefore makes each replacement crash-safe at two levels:
+
+1. Before the rename it creates a hard link to the old inode
+   (`.lima-gmac.prev.<name>` in the same directory). Even if the old directory
+   entry is still the only one U-Boot sees, its inode is still allocated and
+   still contains the previous complete file.
+2. After all writes it flushes and forces an ext4 checkpoint with
+   `sync; fsfreeze -f /; fsfreeze -u /`. Only if the checkpoint succeeds does it
+   remove the previous-file links. If the freeze fails, the links are kept and
+   the next run retries the checkpoint.
+
+This only happens when something actually changed; a boot where the DTB,
+`armbianEnv.txt` and boot script are already correct is write-free, which also
+keeps eMMC wear down. The same `fsfreeze` sequence must be used after any
+manual write to `/boot`, otherwise a power cut can expose the journal problem.
+
+### Fallback when `armbianEnv.txt` is unreadable
+
+`boot.cmd`/`boot.scr` contain an additional safety net immediately before the
+`bootargs` are assembled:
+
+```
+# lima-gmac: fallback if armbianEnv.txt could not be read
+if test -n "${partuuid}" && test "${rootdev}" = "/dev/mmcblk0p1"; then
+	setenv rootdev "PARTUUID=${partuuid}"
+fi
+if test -e ${devtype} ${devnum} ${prefix}dtb/rk322x-box-rgmii-intclk.dtb; then
+	setenv fdtfile "rk322x-box-rgmii-intclk.dtb"
+fi
+```
+
+If U-Boot could not read `armbianEnv.txt` (or read a stale/unrelated file), it
+keeps its built-in `rootdev=/dev/mmcblk0p1`; the block above then switches to
+the partition's `PARTUUID` and selects the generated DTB if it exists. The
+board still boots with working Ethernet even in that degraded state. The
+fallback is idempotent and is only inserted once.
+
 ### Recovery if the board stops at `=>`
 
 First check whether autoboot was simply interrupted. `bootdelay=1` means any
 serial traffic during power-on stops the countdown; in that case `boot` at the
 prompt continues normally.
 
-If `bootflow scan` reports `Failed to load '/boot/dtb/...dtb'` or
-`FDT_ERR_BADMAGIC`, boot once with the known-good DTB from the other DTB
-directory:
+If `bootflow scan` reports `Failed to load '/boot/dtb/...dtb'`,
+`FDT_ERR_BADMAGIC` or `Read outside partition`, boot once with the known-good
+DTB from another DTB directory (or the stored fallback on the root filesystem):
 
 ```
 load mmc 1:1 ${ramdisk_addr_r} /boot/uInitrd
@@ -353,9 +408,36 @@ mw.l 0x11000050 0x80000000
 bootz ${kernel_addr_r} ${ramdisk_addr_r} ${fdt_addr_r}
 ```
 
-Then log in and rerun `/usr/local/sbin/lima-gmac-fix`; it regenerates the
-current kernel's DTB atomically. Reboot and confirm the board reaches Linux
-without serial interaction.
+If no usable DTB exists in `/boot`, use `root=/dev/mmcblk0p1` with the stock
+`rk322x-box.dtb`; Ethernet will not work until the fix is restored, but the
+system is reachable for repair.
+
+Once Linux is up, repair the boot filesystem from authoritative copies:
+
+```
+# 1. Restore the packaged base DTB (never the possibly-stale test backup).
+cp -f /usr/lib/linux-image-$(uname -r)/rk322x-box.dtb \
+      /boot/dtb/.base.dtb
+sync /boot/dtb/.base.dtb
+mv -f /boot/dtb/.base.dtb /boot/dtb/rk322x-box.dtb
+
+# 2. If armbianEnv.txt is wrong, restore it from your backup.
+#    cp -f /root/lima-hardening-backup/armbianEnv.txt /boot/armbianEnv.txt
+
+# 3. Regenerate everything and force a journal checkpoint.
+/usr/local/sbin/lima-gmac-fix
+sync
+fsfreeze -f / && fsfreeze -u /
+
+# 4. Verify before rebooting.
+sha256sum /boot/dtb/rk322x-box.dtb
+fdtget -t s /boot/dtb/rk322x-box-rgmii-intclk.dtb /ethernet@30200000 phy-mode
+grep ^fdtfile /boot/armbianEnv.txt
+```
+
+Reboot and confirm the board reaches Linux without serial interaction. The
+fixer recreates the custom DTB atomically and the boot service re-asserts the
+configuration on the next boot.
 
 ### After a kernel / DTB upgrade
 
@@ -417,6 +499,12 @@ Then reboot.
 * `fdtput -t x` reads numbers as hex.
 * `/boot` is ext4, which is why the `uInitrd` symlink and custom DTB files work
   normally.
+* U-Boot cannot replay the ext4 journal. Do not write files under `/boot` and
+  pull power without an `fsfreeze` checkpoint; use the fixer, which does this
+  automatically, or run `sync; fsfreeze -f /; fsfreeze -u /` yourself.
+* If U-Boot reports `FDT_ERR_BADMAGIC`, `Read outside partition` or a
+  nonsensical `armbianEnv.txt`, suspect an unreplayed journal and follow the
+  recovery procedure in section 6.
 * The RTL8211E is handled by the generic PHY driver; that is expected and fine.
 * `/tmp` is tmpfs on the target and is cleared on reboot.
 * MAC address is provided by U-Boot (`ethaddr`), currently
@@ -434,7 +522,11 @@ Then reboot.
 ls -l /boot/dtb-*/rk322x-box-rgmii-intclk.dtb
 grep ^fdtfile /boot/armbianEnv.txt
 grep -n 11000050 /boot/boot.cmd
+grep -a -c 'lima-gmac: fallback' /boot/boot.scr
 fdtget -t x /boot/dtb/rk322x-box-rgmii-intclk.dtb /ethernet@30200000 snps,reset-gpios
+
+# Force an ext4 checkpoint after any manual /boot write
+sync; fsfreeze -f / && fsfreeze -u /
 
 # Health
 cat /sys/class/net/end0/speed
